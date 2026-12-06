@@ -141,20 +141,24 @@ def validate_and_filter_rows(
         rejected_parts.append(dup_rows)
     working = working.loc[~dup_mask].copy()
 
-    valid_id_mask = working["tower_id"].map(is_valid_tower_id)
+    valid_id_mask = working["tower_id"].map(is_valid_tower_id).astype(bool)
     if (~valid_id_mask).any():
         bad_id_rows = working.loc[~valid_id_mask].copy()
         bad_id_rows["rejection_reason"] = "INVALID_TOWER_ID_REGEX"
         rejected_parts.append(bad_id_rows)
     working = working.loc[valid_id_mask].copy()
 
-    valid_ts_regex = working["timestamp"].map(is_valid_timestamp_format)
-    parsed_ts = pd.to_datetime(working["timestamp"], errors="coerce")
-    valid_ts_mask = valid_ts_regex & parsed_ts.notna()
-    if (~valid_ts_mask).any():
-        bad_ts_rows = working.loc[~valid_ts_mask].copy()
-        bad_ts_rows["rejection_reason"] = "INVALID_TIMESTAMP"
-        rejected_parts.append(bad_ts_rows)
+    if working.empty:
+        valid_ts_mask = pd.Series(False, index=working.index, dtype=bool)
+        parsed_ts = pd.Series(pd.NaT, index=working.index, dtype="datetime64[ns]")
+    else:
+        valid_ts_regex = working["timestamp"].map(is_valid_timestamp_format).astype(bool)
+        parsed_ts = pd.to_datetime(working["timestamp"], errors="coerce")
+        valid_ts_mask = valid_ts_regex & parsed_ts.notna()
+        if (~valid_ts_mask).any():
+            bad_ts_rows = working.loc[~valid_ts_mask].copy()
+            bad_ts_rows["rejection_reason"] = "INVALID_TIMESTAMP"
+            rejected_parts.append(bad_ts_rows)
 
     working = working.loc[valid_ts_mask].copy()
     working["timestamp"] = parsed_ts.loc[valid_ts_mask]
@@ -222,6 +226,43 @@ def _compute_mean_std(values: np.ndarray) -> tuple[float, float]:
     return mean_val, std_val
 
 
+def _compute_z_scores(
+    values: np.ndarray,
+    global_mean: float,
+    global_std: float,
+    small_sample_floor: float,
+) -> np.ndarray:
+    """Compute Z-scores using Leave-One-Out Mean/Std on small datasets (n < 25)."""
+    n = values.size
+    z_scores = np.zeros(n, dtype=float)
+    valid_mask = ~np.isnan(values)
+    valid_count = int(np.sum(valid_mask))
+
+    if valid_count < 2:
+        return z_scores
+
+    if valid_count >= 25:
+        if global_std > 0.0:
+            z_scores[valid_mask] = (values[valid_mask] - global_mean) / global_std
+        return z_scores
+
+    # For small demo CSVs (< 25 rows), Leave-One-Out prevents a single outlier
+    # from inflating Std enough to mask itself under Samuelson's bound.
+    for idx in range(n):
+        if not valid_mask[idx]:
+            continue
+        other_mask = valid_mask.copy()
+        other_mask[idx] = False
+        others = values[other_mask]
+        if others.size < 2:
+            continue
+        other_mean = float(np.mean(others))
+        other_std = max(float(np.std(others, ddof=1)), small_sample_floor)
+        z_scores[idx] = (values[idx] - other_mean) / other_std
+
+    return z_scores
+
+
 def detect_fuel_anomalies(
     df: pd.DataFrame, z_threshold: float = 2.5
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, float | int]]:
@@ -253,11 +294,12 @@ def detect_fuel_anomalies(
 
     fuel_values = result["fuel_tank_liters"].to_numpy(dtype=float)
     level_mean, level_std = _compute_mean_std(fuel_values)
-
-    if level_std > 0.0:
-        level_z = (fuel_values - level_mean) / level_std
-    else:
-        level_z = np.zeros_like(fuel_values, dtype=float)
+    level_z = _compute_z_scores(
+        fuel_values,
+        global_mean=level_mean,
+        global_std=level_std,
+        small_sample_floor=5.0,
+    )
 
     level_spike_mask = np.abs(level_z) > z_threshold
 
@@ -271,13 +313,12 @@ def detect_fuel_anomalies(
     fuel_diff = baseline_series.diff()
     diff_values = fuel_diff.to_numpy(dtype=float)
     change_mean, change_std = _compute_mean_std(diff_values)
-
-    if change_std > 0.0:
-        change_z = np.where(
-            np.isnan(diff_values), 0.0, (diff_values - change_mean) / change_std
-        )
-    else:
-        change_z = np.zeros_like(diff_values, dtype=float)
+    change_z = _compute_z_scores(
+        diff_values,
+        global_mean=change_mean,
+        global_std=change_std,
+        small_sample_floor=2.0,
+    )
 
     anomaly_types = np.full(len(result), "NORMAL", dtype=object)
     anomaly_reasons = np.full(len(result), "", dtype=object)
